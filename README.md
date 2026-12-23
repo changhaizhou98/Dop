@@ -1,77 +1,87 @@
-# DOP: Dynamic Dynamic Operator Optimization
-## Overview
+# Dop
 
-Low-Rank Adaptation (LoRA) is increasingly recognized for its efficiency in fine-tuning large language models (LLMs) with minimal resource overhead. Traditional approaches to serving multiple LoRA models often suffer from redundant computations and low GPU utilization. Our work introduces Dynamic Operator Optimization (Dop), a cutting-edge method that dynamically optimizes the Segmented Gather Matrix-Vector Multiplication (SGMV) operator to address these inefficiencies.
+Dop chooses a segmented LoRA operator for a particular batch layout. Each row uses its assigned adapter. The tuner checks the output against a reference, measures the eligible schedules on the current device and selects the one with the lowest median latency.
 
-Dop significantly enhances computational efficiency by batching GPU operations across different LoRA models, allowing for improved throughput. The core of Dop is its innovative Search Space Constructor, which creates a hierarchical search space. This space divides the optimization process into high-level structural sketches and detailed implementation levels, offering both diversity and flexibility in operator implementation.
+[AAAI 2025 paper](https://doi.org/10.1609/aaai.v39i21.34453) · [Operators](dop/operators.py) · [Search](dop/tuning.py) · [Citation](citation.bib) · [Source history](HISTORY.md)
 
-An advanced Optimization Engine further refines these implementations through evolutionary search, guided by a performance-estimating cost model. This iterative optimization process enables SGMV implementations to dynamically adapt to varying scenarios, ensuring optimal performance.
+This is a new, standalone implementation of the method. It includes no original experiment data, checkpoints or benchmark results. The CLI generates tensors for an operator test. Timing that test cannot establish an end-to-end serving speedup.
 
-We have empirically demonstrated that Dop can enhance throughput by 1.30 to 1.46 times compared to traditional multi-tenant LoRA serving solutions, marking a significant advancement in the field.
+## Run on CPU
 
-## Setup Instructions
-
-### Prerequisites
-Ensure you have Python and the necessary packages installed by following these steps:
-
-1. **Install Python**: Make sure Python is installed on your system. You can download it from [python.org](https://www.python.org/downloads/).
-
-2. **Install TVM**: DOP requires TVM for backend optimizations. Follow the installation instructions on the [TVM official documentation](https://tvm.apache.org/docs/install/index.html).
-
-### Installation
-
-Clone the repository and set up the environment:
+Use Python 3.10 or newer with PyTorch in a fresh environment.
 
 ```bash
-git clone https://github.com/your-github-repo/dop.git
-cd dop
-pip install -r requirements.txt
+git clone https://github.com/changhaizhou98/Dop.git
+cd Dop
+python -m pip install -e ".[test]"
+python examples/dispatch.py
+python -m dop --backend torch --outdir runs/cpu
+python -m pytest -q
 ```
 
-Running the Optimization Script
-The `best.py` script is designed to find the best operator configurations:
+The CPU search compares a loop over segments, an indexed batched multiplication and several row tile sizes. `best.py`, `best_search.py` and `scripts/run_search.sh` are also CLI entry points.
+
+## Apply adapters to a batch
+
+Let `x` have shape `[rows, input]`. The adapter banks have shapes `[adapters, input, rank]` and `[adapters, rank, output]`. For a row assigned to adapter `j`, Dop computes `residual + scale * ((x @ A[j]) @ B[j])`. The residual is optional. Inputs share a device and a floating-point dtype. The implementation targets inference with a common rank across adapters.
+
+```python
+import torch
+from dop import Dispatcher, Layout, Problem, reference
+
+layout = Layout.from_ids([2, 2, 0, 1, 1, 1, 2])
+batch = Problem(
+    x=torch.randn(7, 32),
+    a=torch.randn(3, 32, 4),
+    b=torch.randn(3, 4, 64),
+    layout=layout,
+    residual=torch.randn(7, 64),
+    scale=0.25,
+)
+dispatch = Dispatcher(backend="torch")
+output = dispatch(batch)
+torch.testing.assert_close(output, reference(batch), rtol=2e-4, atol=2e-5)
+```
+
+The layout preserves row order. Explicit boundaries such as `Layout((0, 2, 2, 5), (1, 0, 1))` allow empty segments and repeated adapter IDs. The first boundary must be zero and the last must equal the number of rows.
+
+`Dispatcher` caches the selected plan by shape, layout, tensor strides, dtype, device, residual presence and scale. It binds the current tensors on each call. For fixed buffers, use `fn = prepare(batch, Plan(**result["plan"]))` after `result = tune(batch)`, importing `prepare`, `Plan` and `tune` from `dop`. Bind again when buffers change.
+
+## Run compiled operators
+
+### CUDA
+
+Use a CUDA-enabled build of PyTorch and a compatible Triton installation. The kernels accept contiguous inputs and weights in FP16, BF16 or FP32 on supported NVIDIA hardware. The two-stage kernel writes the low-rank intermediate to device memory. For ranks up to 64, a fused candidate keeps the intermediate within a program while processing output tiles. Both use masked edge tiles and FP32 dot-product accumulation.
+
 ```bash
-python best.py
-
+python -m pip install -e ".[cuda]"
+python -m dop --backend triton --device cuda --dtype float16 \
+  --rows 1024 --in-features 4096 --out-features 11008 --rank 16 \
+  --segments 50 --adapters 50 --trials 12 --repeats 11 --inner 5 \
+  --outdir runs/cuda
 ```
-This script generates a TVM log file containing the best tuning information.
 
-### Understanding the Tuning Parameters
-The TVM log file records various optimization steps taken during the auto-tuning process. Here’s a breakdown of what each parameter represents:
+### TVM with LLVM
 
-AN (AnnotationStep): Adds annotations to the loop levels.\
-FU (FuseStep): Fuses two consecutive loop levels to enhance data locality and reduce loop overhead.\
-PR (PragmaStep): Inserts pragmas in the generated code for additional compiler directives.\
-RE (ReorderStep): Reorders loop levels to optimize memory access patterns and parallelism.\
-SP (SplitStep): Splits a loop level into two nested levels to fine-tune granularity of computation.\
-FSP (FollowSplitStep): Follows a SplitStep, adjusting subsequent operations to maintain logical correctness.\
-FFSP (FollowFusedSplitStep): Follows a fusion of splits, adjusting for combined granularity changes.\
-SA (StorageAlignStep): Aligns data storage for more efficient memory access.\
-CA (ComputeAtStep): Moves computation closer to the memory location where data resides.\
-CI (ComputeInlineStep): Inlines computation to eliminate loop overhead where possible.\
-CR (ComputeRootStep): Sets the computation to occur at the 'root' level, affecting all subsequent operations.\
-CHR (CacheReadStep): Caches data read from memory to improve access speeds.\
-CHW (CacheWriteStep): Caches data written to memory to optimize write operations.\
-RF (RfactorStep): Factorizes a reduction operation to enable parallelism in reductions.\
-
-### Applying Log File Insights
-With the tuning log generated, incorporate the suggested optimizations into your sgmv.cuh file in the src directory to enhance performance.
-
-### Running Benchmarks
-To verify the improvements:
+The TVM path compiles both contractions as tensor expressions for FP32 CPU inputs. It searches row unrolling and column vectorization using the current TensorIR scheduling API. The implementation was checked with Apache TVM 0.27.0.post1.
 
 ```bash
-python -m benchmarks.bench_textgen_lora --batch-size 32
+python -m pip install -e ".[tvm]"
+python -m dop --backend tvm --rows 19 --in-features 31 --out-features 67 \
+  --rank 7 --trials 8 --repeats 5 --outdir runs/llvm
 ```
 
-# Acknowledgements
+## How a plan wins
 
-We would like to express our gratitude to the developers of **Punica** and **TVM** for their pioneering technologies that have significantly influenced the development of our Dynamic Operator Optimization (Dop) system.
+1. Enumerate structural choices and legal tiles for the requested backend. Start with several distinct schedules.
+2. Compare each candidate with an independently computed reference using the recorded absolute and relative tolerances. Discard failed builds, incorrect answers and invalid timings.
+3. Fit a ridge model to the logarithm of observed latencies. Propose one-coordinate changes around the fastest measured schedules and periodically explore outside that neighborhood. The model only decides which schedule to time next.
+4. Select the fastest valid median. Time the selected plan and a segmented PyTorch baseline again in alternating order. A ratio below one means the baseline was faster in this comparison.
 
-## Punica
-**Punica** has been instrumental in demonstrating the efficiency of Low-Rank Adaptation (LoRA) for fine-tuning large language models (LLMs). LoRA is notably resource-efficient, adding minimal storage and memory overhead to pretrained LLMs. Punica's approach allows the simultaneous running of multiple LoRA-finetuned models with the overhead of only a single model by leveraging a sophisticated method of matrix operation that manages multiple sets of adaptations (A1, B1, A2, B2, ..., An, Bn) efficiently. This batching effect ensures high computational efficiency and reduced latency across multiple inputs.
+With `--outdir`, choose an empty directory. `trials.jsonl` records the raw timings or rejection reason for each attempt. `result.json` includes the winning schedule, workload, tolerances and paired measurements. With no valid timing the program exits with an error and writes no winner. The timer synchronizes the device and includes Python dispatch and output allocation for prepared operators. Setup, compilation, transfers to the device and the rest of a serving system are outside this measurement.
 
-## TVM
-**TVM** has provided an essential framework for optimizing and accelerating the machine learning workloads that underpin our Dop system. TVM's versatile compiler infrastructure allows us to fine-tune and optimize our models across diverse hardware architectures, contributing significantly to the performance enhancements we achieve in LoRA model serving.
+## Legacy records
 
-The synergistic technologies of Punica and TVM have enabled us to push the boundaries of what's possible in the optimization of deep learning models. Their tools and frameworks have been crucial in helping us implement the Segmented Gather Matrix-Vector Multiplication (SGMV) optimizations that are central to Dop's performance improvements.
+`python -m dop --audit-tvm PATH` inspects a TVM auto-scheduler v0.6 log without executing it. It rejects nonzero error codes, failure sentinels, nonfinite costs and malformed records. Exit status 2 means no usable record. Historic logs are never used for dispatch. The [earlier repository](https://github.com/harrysyz99/Dop/tree/59e50ae0894b1043e275828a157354befd7e67a3) remains available for provenance. See also [Punica](https://github.com/punica-ai/punica), [TVM](https://github.com/apache/tvm) and [Triton](https://github.com/triton-lang/triton).
+
+[Apache-2.0 license](LICENSE)

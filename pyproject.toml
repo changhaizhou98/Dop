@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dop-sgmv"
+version = "0.1.0"
+description = "Measured operator search for segmented multi-adapter LoRA inference"
+requires-python = ">=3.10"
+readme = "README.md"
+license = {file = "LICENSE"}
+dependencies = ["torch>=2.3", "numpy>=1.24"]
+
+[project.optional-dependencies]
+tvm = ["apache-tvm>=0.25,<0.28"]
+cuda = ["triton>=3.2"]
+test = ["pytest>=8"]
+
+[project.scripts]
+dop = "dop.cli:main"
+
+[project.urls]
+Repository = "https://github.com/changhaizhou98/Dop"
+
+[tool.setuptools]
+packages = ["dop"]
+
+[tool.ruff]
+line-length = 100
+[tool.pytest.ini_options]
+testpaths = ["tests"]
