@@ -165,3 +165,29 @@ def test_direct_api_when_process_defaults_to_tf32():
         assert torch.get_float32_matmul_precision() == "high"
     finally:
         torch.set_float32_matmul_precision(previous)
+
+
+def test_llvm_unaligned_and_strided_inputs_are_refreshed():
+    pytest.importorskip("tvm")
+    from dop.llvm import _compile
+
+    p = problem(dtype=torch.float32)
+    x = torch.empty(p.x.numel() + 1)[1:].view_as(p.x)
+    x.copy_(p.x)
+    assert x.is_contiguous() and x.data_ptr() % 64 != 0
+    a = p.a.transpose(1, 2).contiguous().transpose(1, 2)
+    assert not a.is_contiguous()
+    p = replace(p, x=x, a=a)
+    plan = Plan("tvm", 4, 8)
+    run = prepare(p, plan)
+    first = run()
+    torch.testing.assert_close(first, oracle(p), rtol=2e-4, atol=2e-5)
+    p.x.add_(1)
+    p.a.mul_(0.25)
+    second = run()
+    torch.testing.assert_close(second, oracle(p), rtol=2e-4, atol=2e-5)
+    assert not torch.equal(first, second)
+    hits = _compile.cache_info().hits
+    other = problem(dtype=torch.float32)
+    torch.testing.assert_close(prepare(other, plan)(), oracle(other), rtol=2e-4, atol=2e-5)
+    assert _compile.cache_info().hits == hits + 1

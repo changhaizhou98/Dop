@@ -63,7 +63,7 @@ python -m dop --backend triton --device cuda --dtype float16 \
 
 ### TVM with LLVM
 
-The TVM path compiles both contractions as tensor expressions for FP32 CPU inputs. It searches row unrolling and column vectorization using the current TensorIR scheduling API. The implementation was checked with Apache TVM 0.27.0.post1.
+The TVM path compiles both contractions as tensor expressions for FP32 CPU inputs. It searches row unrolling and column vectorization using the current TensorIR scheduling API. Compiled schedules are cached by shape and plan. Strided or unaligned tensors are copied to aligned buffers on every call, including timed calls. The implementation was checked with Apache TVM 0.27.0.post1.
 
 ```bash
 python -m pip install -e ".[tvm]"

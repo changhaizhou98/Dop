@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 
-def prepare_tvm(p, plan):
-    import torch
 
-    if p.x.device.type != "cpu" or p.x.dtype != torch.float32:
-        raise ValueError("TVM LLVM requires float32 CPU inputs")
+@lru_cache
+def _compile(shape, plan):
+    """Cache generated code only, never input buffers or results."""
     import tvm
     from tvm import te
 
-    t, n, k, r, o = p.key[:5]
+    t, n, k, r, o = shape
     x = te.placeholder((t, k), "float32", "x")
     a = te.placeholder((n, k, r), "float32", "a")
     b = te.placeholder((n, r, o), "float32", "b")
@@ -34,17 +34,36 @@ def prepare_tvm(p, plan):
         sch.unroll(ri)
         sch.vectorize(ci)
 
-    module = tvm.compile(sch.mod, target="llvm")
-    # Export an independent tensor for every invocation to avoid aliasing
-    # an earlier result. All arguments use the runtime's DLPack bridge.
-    inputs = [
-        tvm.runtime.from_dlpack(v.detach().contiguous())
-        for v in (p.x, p.a, p.b, p.layout.tokens("cpu"))
-    ]
+    return tvm.compile(sch.mod, target="llvm")
+
+
+def prepare_tvm(p, plan):
+    import torch
+
+    if p.x.device.type != "cpu" or p.x.dtype != torch.float32:
+        raise ValueError("TVM LLVM requires float32 CPU inputs")
+    import tvm
+
+    shape = p.key[:5]
+    module = _compile(shape, plan)
     fn = module["main"]
+    inputs = []
+    copies = []
+    for value in (p.x, p.a, p.b, p.layout.tokens("cpu")):
+        tensor = value.detach()
+        # DLPack requires 64-byte alignment for these TVM buffers. Contiguous
+        # PyTorch views and tensors backed by NumPy may start at an offset.
+        if not tensor.is_contiguous() or tensor.data_ptr() % 64:
+            aligned = torch.empty(tensor.shape, dtype=tensor.dtype, device="cpu")
+            copies.append((aligned, tensor))
+            tensor = aligned
+        inputs.append(tvm.runtime.from_dlpack(tensor))
 
     def run():
-        result = torch.empty((t, o), dtype=torch.float32)
+        # Refresh staged values on each call, including timed invocations.
+        for dst, src in copies:
+            dst.copy_(src)
+        result = torch.empty((shape[0], shape[4]), dtype=torch.float32, device="cpu")
         fn(*inputs, tvm.runtime.from_dlpack(result))
         return p.finish(result)
 
