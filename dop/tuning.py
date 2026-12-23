@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .operators import Plan, Problem, candidates, prepare, reference
+from .operators import Plan, Problem, candidates, ieee_matmul, prepare, reference
 
 
 def _sync(p):
@@ -91,12 +91,14 @@ def _check(expected, out):
 
 
 def _time_us(p, fn, inner):
-    _sync(p)
-    start = time.perf_counter_ns()
-    for _ in range(inner):
-        result = fn()
-    _sync(p)
-    elapsed = (time.perf_counter_ns() - start) / (inner * 1000)
+    # Set the same precision for the two paths before starting the timer.
+    with ieee_matmul(p):
+        _sync(p)
+        start = time.perf_counter_ns()
+        for _ in range(inner):
+            result = fn()
+        _sync(p)
+        elapsed = (time.perf_counter_ns() - start) / (inner * 1000)
     if not _valid_time(elapsed):
         raise RuntimeError("invalid timer reading")
     return elapsed, result
@@ -270,6 +272,7 @@ def tune(p: Problem, *, backend="auto", trials=12, warmup=3, repeats=9, inner=3,
         "plan": asdict(plan),
         "trials": rows,
         "comparison": comparison,
+        "validation_compute_dtype": "float64",
         "timing": "synchronized wall time including dispatch and output allocation, resident inputs",
         "warmup": warmup,
         "repeats": repeats,

@@ -129,3 +129,39 @@ def test_layout_from_ids_preserves_disjoint_runs():
         Layout.from_ids([])
     with pytest.raises(TypeError):
         Layout.from_ids([1, True])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_direct_api_when_process_defaults_to_tf32():
+    pytest.importorskip("triton")
+    from dop import Dispatcher
+
+    gen = torch.Generator(device="cuda").manual_seed(11)
+
+    def draw(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen, dtype=torch.float32)
+
+    p = Problem(
+        draw(9, 13),
+        draw(3, 13, 5) / 13**0.5,
+        draw(3, 5, 27) / 5**0.5,
+        Layout.from_ids([1, 1, 0, 0, 0, 1, 1, 2, 2]),
+        draw(9, 27),
+        -0.375,
+    )
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        expected = oracle(p)
+        torch.testing.assert_close(reference(p, precise=True), expected, atol=2e-5, rtol=2e-4)
+        for plan in [
+            Plan("segmented"),
+            Plan("triton", 16, 32, 16, 2),
+            Plan("triton_fused", 16, 32, 16, 2),
+        ]:
+            torch.testing.assert_close(prepare(p, plan)(), expected, atol=2e-5, rtol=2e-4)
+        dispatch = Dispatcher(backend="triton", trials=4, repeats=2, inner=1)
+        torch.testing.assert_close(dispatch(p), expected, atol=2e-5, rtol=2e-4)
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(previous)

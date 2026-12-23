@@ -74,7 +74,6 @@ def main(argv=None):
     if args.threads < 1:
         parser.error("threads must be positive")
     torch.set_num_threads(args.threads)
-    torch.set_float32_matmul_precision("highest")
     p = make_problem(args)
     stream = None
     if args.outdir:

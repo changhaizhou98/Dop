@@ -143,3 +143,19 @@ def test_cli_evidence_and_output_isolation(tmp_path):
     assert result["trials"] == trials and result["input_source"] == "generated_tensors"
     with pytest.raises(SystemExit):
         main(args)
+
+
+def test_tuning_restores_matmul_precision_even_after_a_failure():
+    p = small()
+    previous = torch.get_float32_matmul_precision()
+    try:
+        torch.set_float32_matmul_precision("high")
+        run = tune(p, trials=3, repeats=2, warmup=1, inner=1)
+        assert run["validation_compute_dtype"] == "float64"
+        assert torch.get_float32_matmul_precision() == "high"
+        with pytest.raises(RuntimeError), tuning.ieee_matmul(p):
+            assert torch.get_float32_matmul_precision() == "highest"
+            raise RuntimeError("abort")
+        assert torch.get_float32_matmul_precision() == "high"
+    finally:
+        torch.set_float32_matmul_precision(previous)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -154,20 +155,44 @@ class Problem:
         return y if self.residual is None else y + self.residual
 
 
+@contextmanager
+def ieee_matmul(p: Problem):
+    """Keep the comparison and the selected PyTorch plan on the same FP32 path."""
+    previous = torch.get_float32_matmul_precision()
+    change = p.x.dtype == torch.float32 and previous != "highest"
+    if change:
+        torch.set_float32_matmul_precision("highest")
+    try:
+        yield
+    finally:
+        if change:
+            torch.set_float32_matmul_precision(previous)
+
+
+def _bind_torch(p, op):
+    def run():
+        if p.x.dtype != torch.float32 or torch.get_float32_matmul_precision() == "highest":
+            return op()
+        with ieee_matmul(p):
+            return op()
+
+    return run
+
+
 def reference(p: Problem, *, precise: bool = False) -> torch.Tensor:
-    """The two contractions are independent of the tiling and tuning logic."""
-    dtype = (
-        torch.float64
-        if precise and p.x.dtype == torch.float64
-        else torch.float32
-        if precise
-        else p.x.dtype
-    )
-    blocks = [
-        (p.x[lo:hi].to(dtype) @ p.a[k].to(dtype)) @ p.b[k].to(dtype)
-        for lo, hi, k in p.layout.segments
-    ]
-    return p.finish(torch.cat(blocks)).to(p.x.dtype)
+    """Use FP64 for validation, including both contractions, scale and residual."""
+    dtype = torch.float64 if precise else p.x.dtype
+
+    def evaluate():
+        blocks = [
+            (p.x[lo:hi].to(dtype) @ p.a[k].to(dtype)) @ p.b[k].to(dtype)
+            for lo, hi, k in p.layout.segments
+        ]
+        return p.finish(torch.cat(blocks)).to(p.x.dtype)
+
+    if precise:
+        return evaluate()
+    return _bind_torch(p, evaluate)()
 
 
 def prepare(p: Problem, plan: Plan) -> Callable[[], torch.Tensor]:
@@ -178,7 +203,7 @@ def prepare(p: Problem, plan: Plan) -> Callable[[], torch.Tensor]:
         def segmented():
             return p.finish(torch.cat([(x @ a) @ b for x, a, b in slices]))
 
-        return segmented
+        return _bind_torch(p, segmented)
     if plan.backend == "batched":
         ids = p.layout.tokens(p.x.device)
 
@@ -186,7 +211,7 @@ def prepare(p: Problem, plan: Plan) -> Callable[[], torch.Tensor]:
             hidden = torch.bmm(p.x.unsqueeze(1), p.a.index_select(0, ids))
             return p.finish(torch.bmm(hidden, p.b.index_select(0, ids)).squeeze(1))
 
-        return batched
+        return _bind_torch(p, batched)
     if plan.backend == "rows":
         chunks = [
             (start, min(end, start + plan.rows), k)
@@ -200,7 +225,7 @@ def prepare(p: Problem, plan: Plan) -> Callable[[], torch.Tensor]:
                 torch.mm(p.x[lo:hi] @ p.a[k], p.b[k], out=result[lo:hi])
             return p.finish(result)
 
-        return tiled
+        return _bind_torch(p, tiled)
     if plan.backend == "tvm":
         from .llvm import prepare_tvm
 

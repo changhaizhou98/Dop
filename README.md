@@ -74,9 +74,11 @@ python -m dop --backend tvm --rows 19 --in-features 31 --out-features 67 \
 ## How a plan wins
 
 1. Enumerate structural choices and legal tiles for the requested backend. Start with several distinct schedules.
-2. Compare each candidate with an independently computed reference using the recorded absolute and relative tolerances. Discard failed builds, incorrect answers and invalid timings.
+2. Compare each candidate with an FP64 reference rounded to the output dtype using the recorded absolute and relative tolerances. Discard failed builds, incorrect answers and invalid timings.
 3. Fit a ridge model to the logarithm of observed latencies. Propose one-coordinate changes around the fastest measured schedules and periodically explore outside that neighborhood. The model only decides which schedule to time next.
 4. Select the fastest valid median. Time the selected plan and a segmented PyTorch baseline again in alternating order. A ratio below one means the baseline was faster in this comparison.
+
+For FP32 input, PyTorch comparisons temporarily request its highest matmul precision and restore the previous setting. PyTorch exposes this setting process-wide, so isolate tuning from unrelated concurrent workloads that change it.
 
 With `--outdir`, choose an empty directory. `trials.jsonl` records the raw timings or rejection reason for each attempt. `result.json` includes the winning schedule, workload, tolerances and paired measurements. With no valid timing the program exits with an error and writes no winner. The timer synchronizes the device and includes Python dispatch and output allocation for prepared operators. Setup, compilation, transfers to the device and the rest of a serving system are outside this measurement.
 
