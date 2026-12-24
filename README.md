@@ -1,6 +1,6 @@
 # Dop
 
-Dop chooses a segmented LoRA operator for a particular batch layout. Each row uses its assigned adapter. The tuner checks the output against a reference, measures the eligible schedules on the current device and selects the one with the lowest median latency.
+Dop searches for a segmented LoRA operator for a batch layout and device. It evolves programs using a cost model trained on measured throughput. Each row uses its assigned adapter. Only numerically verified, timed programs can win.
 
 [AAAI 2025 paper](https://doi.org/10.1609/aaai.v39i21.34453) · [Operators](dop/operators.py) · [Search](dop/tuning.py) · [Citation](citation.bib) · [Source history](HISTORY.md)
 
@@ -51,19 +51,21 @@ The layout preserves row order. Explicit boundaries such as `Layout((0, 2, 2, 5)
 
 ### CUDA
 
-Use a CUDA-enabled build of PyTorch and a compatible Triton installation. The kernels accept contiguous inputs and weights in FP16, BF16 or FP32 on supported NVIDIA hardware. The two-stage kernel writes the low-rank intermediate to device memory. For ranks up to 64, a fused candidate keeps the intermediate within a program while processing output tiles. Both use masked edge tiles and FP32 dot-product accumulation.
+Use a CUDA-enabled build of PyTorch and a compatible Triton installation. The kernels accept contiguous inputs and weights in FP16, BF16 or FP32 on supported NVIDIA hardware. The two-stage kernel materializes the shrink result and permits independent row tiles and warp counts for expansion. Split-K expansion partitions the rank dimension, writes FP32 partials, then combines them before applying scale and residual once. For ranks up to 64, fusion can keep the low-rank tile inside one program. A separate choice fuses the scale and residual into the final write. Edge masks cover partial rows, columns and reductions.
 
 ```bash
 python -m pip install -e ".[cuda]"
 python -m dop --backend triton --device cuda --dtype float16 \
   --rows 1024 --in-features 4096 --out-features 11008 --rank 16 \
-  --segments 50 --adapters 50 --trials 12 --repeats 11 --inner 5 \
+  --workload skewed --adapters 50 --trials 12 --repeats 11 --inner 5 \
   --outdir runs/cuda
 ```
 
+`--workload` supports four request patterns from [Section 4.1](https://ojs.aaai.org/index.php/AAAI/article/view/34453). `distinct` uses one adapter per row, `uniform` samples uniformly from `ceil(sqrt(rows))` adapters, `skewed` uses a finite Zipf distribution with exponent 1.5 over `--adapters`, and `identical` uses a single adapter. The default `ragged` is a separate boundary test controlled by `--segments`. Request order is preserved.
+
 ### TVM with LLVM
 
-The TVM path compiles both contractions as tensor expressions for FP32 CPU inputs. It searches row unrolling and column vectorization using the current TensorIR scheduling API. Compiled schedules are cached by shape and plan. Strided or unaligned tensors are copied to aligned buffers on every call, including timed calls. The implementation was checked with Apache TVM 0.27.0.post1.
+The TVM path compiles both contractions as tensor expressions for FP32 CPU inputs. The two nodes have independent row unroll and column vector widths. TensorIR also varies parallel row execution and whether shrink is computed globally or inside each expand row tile. Compiled schedules are cached by shape and plan. Strided or unaligned tensors are copied to aligned buffers on every call, including timed calls. The implementation was checked with Apache TVM 0.27.0.post1.
 
 ```bash
 python -m pip install -e ".[tvm]"
@@ -73,10 +75,15 @@ python -m dop --backend tvm --rows 19 --in-features 31 --out-features 67 \
 
 ## How a plan wins
 
-1. Enumerate structural choices and legal tiles for the requested backend. Start with several distinct schedules.
-2. Compare each candidate with an FP64 reference rounded to the output dtype using the recorded absolute and relative tolerances. Discard failed builds, incorrect answers and invalid timings.
-3. Fit a ridge model to the logarithm of observed latencies. Propose one-coordinate changes around the fastest measured schedules and periodically explore outside that neighborhood. The model only decides which schedule to time next.
-4. Select the fastest valid median. Time the selected plan and a segmented PyTorch baseline again in alternating order. A ratio below one means the baseline was faster in this comparison.
+The [search implementation](dop/evolution.py) follows Sections 3.4 and 3.5 of the [AAAI paper](https://ojs.aaai.org/index.php/AAAI/article/download/34453/36608).
+
+1. Build structural sketches from the shrink and expand graph, then sample legal tile, parallelism, storage and compiler annotations. Measure an initial batch on the requested device.
+2. Compare each program with the FP64 reference rounded to the output dtype. Reject failed compilation, incorrect outputs and invalid timings. Record unmodified timing samples. For the fixed workload, an observed throughput `y` is the row count divided by median elapsed seconds.
+3. Fit a shared linear statement model `f` on static features including arithmetic intensity, estimated traffic, loop geometry and placement. The program prediction is the sum of statement contributions. Minimize `Σ y (Σ f(s) − y)²` over measured programs by weighted least squares. The paper specifies the loss. The feature mapping and linear model are reference implementation choices.
+4. Retain measured elites, add fresh schedules and use predicted throughput in tournament selection. Mutate legal annotations or inherit the shrink and expand nodes from compatible parents. Compile, verify and time the proposed batch, then refit the model. Predictions are logged separately and cannot enter the final ranking.
+5. Select the fastest valid median. Measure that plan and a segmented PyTorch baseline again in alternating order. A reference-over-selected ratio below one indicates the reference was faster in this comparison.
+
+`--mutation-iterations` defaults to 300 proposal iterations, distributed across search batches. `--trials` independently limits the number of distinct hardware measurements, including the initial batch and rejected trials. `--population` controls the number of evolving candidates and `--measurement-batch` sets the number to measure per update. `--seed` controls the initial workload and proposal stream. Device timing can change the trajectory. A small finite space can be exhausted early. The six PyTorch plans exercise dispatch and timing. Use TVM or Triton to exercise independent node schedules and crossover.
 
 For FP32 input, PyTorch comparisons temporarily request its highest matmul precision and restore the previous setting. PyTorch exposes this setting process-wide, so isolate tuning from unrelated concurrent workloads that change it.
 

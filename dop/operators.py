@@ -81,20 +81,53 @@ class Plan:
     cols: int = 0
     reduction: int = 0
     warps: int = 0
+    # A zero expansion annotation inherits its shrink counterpart.
+    expand_rows: int = 0
+    expand_cols: int = 0
+    expand_warps: int = 0
+    stages: int = 0
+    split_k: int = 1
+    fuse_add: bool = False
+    local: bool = False
+    parallel: bool = False
+
+    @property
+    def sketch(self):
+        """Structural choices before loop and tile annotations."""
+        return self.backend, self.local, self.split_k > 1, self.fuse_add
 
     def __post_init__(self):
-        nums = (self.rows, self.cols, self.reduction, self.warps)
-        if any(type(n) is not int or n < 0 for n in nums):
-            raise ValueError("tile sizes must be nonnegative integers")
-        if self.backend in {"segmented", "batched"} and not any(nums):
-            return
-        if self.backend == "rows" and self.rows > 0 and not any(nums[1:]):
+        nums = (
+            self.rows,
+            self.cols,
+            self.reduction,
+            self.warps,
+            self.expand_rows,
+            self.expand_cols,
+            self.expand_warps,
+            self.stages,
+            self.split_k,
+        )
+        if any(type(n) is not int or n < 0 for n in nums) or not self.split_k:
+            raise ValueError("invalid schedule dimensions")
+        if any(type(f) is not bool for f in (self.fuse_add, self.local, self.parallel)):
+            raise ValueError("schedule switches must be boolean")
+        if self.backend in {"segmented", "batched", "rows"} and (
+            not any(nums[1:-1])
+            and self.split_k == 1
+            and not (self.fuse_add or self.local or self.parallel)
+            and ((self.backend == "rows") == bool(self.rows))
+        ):
             return
         if (
             self.backend == "tvm"
             and self.rows in (1, 2, 4, 8)
             and self.cols in (1, 2, 4, 8, 16, 32)
-            and not any(nums[2:])
+            and self.expand_rows in (0, 1, 2, 4, 8)
+            and self.expand_cols in (0, 1, 2, 4, 8, 16, 32)
+            and not any((self.reduction, self.warps, self.expand_warps, self.stages))
+            and self.split_k == 1
+            and not self.fuse_add
         ):
             return
         if (
@@ -103,8 +136,24 @@ class Plan:
             and self.cols in (16, 32, 64, 128)
             and self.reduction in (16, 32, 64)
             and self.warps in (2, 4, 8)
+            and self.stages in (0, 2, 3, 4)
+            and not (self.local or self.parallel)
+            and self.expand_cols == 0
         ):
-            return
+            if (
+                self.backend == "triton_fused"
+                and self.split_k == 1
+                and not self.expand_rows
+                and not self.expand_warps
+            ):
+                return
+            if (
+                self.backend == "triton"
+                and self.split_k in (1, 2, 4)
+                and self.expand_rows in (0, 16, 32, 64)
+                and self.expand_warps in (0, 2, 4, 8)
+            ):
+                return
         raise ValueError(f"invalid operator plan {self}")
 
 
@@ -248,22 +297,62 @@ def lora_sgmv(x, a, b, layout, *, residual=None, scale=1.0, plan=None):
 
 
 def candidates(p: Problem, backend: str) -> list[Plan]:
+    """Derive graph sketches, then bind legal per-node loop annotations."""
+    from itertools import product
+
     if backend == "auto":
         backend = "triton" if p.x.is_cuda else "torch"
     if backend == "torch":
         return [Plan("segmented"), Plan("batched")] + [Plan("rows", m) for m in (1, 4, 16, 64)]
+    result = []
     if backend == "tvm":
-        return [Plan("tvm", m, n) for m in (1, 2, 4, 8) for n in (1, 4, 8, 16)]
-    if backend == "triton":
-        # Structural choice first. Only fused kernels keep an entire rank
-        # tile live while streaming the output projection.
-        sketches = ["triton", "triton_fused"] if p.a.shape[-1] <= 64 else ["triton"]
-        return [
-            Plan(sketch, m, n, k, w)
-            for sketch in sketches
-            for m in (16, 32, 64)
-            for n in (32, 64, 128)
-            for k in (16, 32, 64)
-            for w in (2, 4)
-        ]
-    raise ValueError("expected auto, torch, tvm or triton")
+        # Compute the intermediate globally or under an expand row tile.
+        # Each contraction has independent unroll and vector widths.
+        tiles = list(product((1, 2, 4, 8), (1, 4, 8, 16)))
+        for local, parallel in product((False, True), repeat=2):
+            for (m, n), (u, v) in product(tiles, repeat=2):
+                if local and m > u:
+                    continue
+                result.append(
+                    Plan("tvm", m, n, expand_rows=u, expand_cols=v, local=local, parallel=parallel)
+                )
+        return result
+    if backend != "triton":
+        raise ValueError("expected auto, torch, tvm or triton")
+    rank = p.a.shape[-1]
+    finish = [False, True] if p.residual is not None or p.scale != 1.0 else [False]
+    # A fused graph keeps the intermediate entirely inside one program.
+    if rank <= 64:
+        for m, n, k, w, s, add in product(
+            (16, 32, 64), (32, 64, 128), (16, 32, 64), (2, 4), (2, 4), finish
+        ):
+            result.append(Plan("triton_fused", m, n, k, w, stages=s, fuse_add=add))
+    # Materialization permits independent thread ownership and split-K
+    # reduction on expand. Only legal producer/consumer bindings are listed.
+    splits = [s for s in (1, 2, 4) if s <= rank]
+    for m, n, k, w, u, v, s, parts, add in product(
+        (16, 32, 64),
+        (32, 64, 128),
+        (16, 32, 64),
+        (2, 4),
+        (16, 32, 64),
+        (2, 4),
+        (2, 4),
+        splits,
+        finish,
+    ):
+        result.append(
+            Plan(
+                "triton",
+                m,
+                n,
+                k,
+                w,
+                expand_rows=u,
+                expand_warps=v,
+                stages=s,
+                split_k=parts,
+                fuse_add=add,
+            )
+        )
+    return result

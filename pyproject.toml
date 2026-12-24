@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dop-sgmv"
-version = "0.1.0"
+version = "0.2.0"
 description = "Measured operator search for segmented multi-adapter LoRA inference"
 requires-python = ">=3.10"
 readme = "README.md"

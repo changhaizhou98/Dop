@@ -10,9 +10,9 @@ from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
-import numpy as np
 import torch
 
+from .evolution import Evolution
 from .operators import Plan, Problem, candidates, ieee_matmul, prepare, reference
 
 
@@ -166,64 +166,6 @@ def select_valid(trials):
     return min(eligible, key=lambda row: row["median_us"])
 
 
-def _features(p, plan):
-    rows, cols, red, warps = plan.rows or 1, plan.cols or 1, plan.reduction or 1, plan.warps or 1
-    tiles = sum(math.ceil((hi - lo) / rows) for lo, hi, _ in p.layout.segments)
-    _, _, k, r, o = p.key[:5]
-    programs = tiles * (math.ceil(r / min(cols, max(16, r))) + math.ceil(o / cols))
-    return [
-        1.0,
-        math.log2(rows),
-        math.log2(cols),
-        math.log2(red),
-        math.log2(warps),
-        math.log2(tiles),
-        math.log2(programs),
-        math.log2(rows * cols / warps),
-        math.ceil(k / red) * red / k,
-        math.ceil(o / cols) * cols / o,
-        tiles * rows / len(p.x),
-        float(plan.backend == "batched"),
-        float(plan.backend == "segmented"),
-        float(plan.backend == "triton_fused"),
-    ]
-
-
-def _next(p, remaining, measured):
-    # Seed several different tile families, then mutate measured elites
-    # and use ridge regression to screen their untried one-coordinate edits.
-    valid = [r for r in measured if r["valid"]]
-    tried = {v["plan"]["backend"] for v in measured}
-    for i, plan in enumerate(remaining):
-        if plan.backend not in tried:
-            return remaining.pop(i), "initial"
-    if len(valid) < 3:
-        return remaining.pop(len(remaining) // 2 if len(measured) % 2 else 0), "initial"
-    if len(measured) % 4 == 0:
-        return remaining.pop(-1), "explore"
-    train = np.asarray([_features(p, Plan(**v["plan"])) for v in valid], dtype=float)
-    target = np.log([v["median_us"] for v in valid])
-    mean = train.mean(0)
-    scale = train.std(0)
-    scale[scale < 1.0e-8] = 1.0
-    design = (train - mean) / scale
-    coef = np.linalg.solve(
-        design.T @ design + 0.2 * np.eye(design.shape[1]), design.T @ (target - target.mean())
-    )
-    elite = sorted(valid, key=lambda v: v["median_us"])[:3]
-    neighbors = [
-        cfg
-        for cfg in remaining
-        if any(sum(val != e["plan"][key] for key, val in asdict(cfg).items()) == 1 for e in elite)
-    ]
-    pool = neighbors or remaining
-    chosen = min(
-        pool, key=lambda cfg: (float(((np.asarray(_features(p, cfg)) - mean) / scale) @ coef), cfg)
-    )
-    remaining.remove(chosen)
-    return chosen, "predicted_neighbor" if neighbors else "predicted_global"
-
-
 def _paired(p, plan, expected, warmup, repeats, inner):
     ops = {"reference": prepare(p, Plan("segmented")), "selected": prepare(p, plan)}
     samples = {key: [] for key in ops}
@@ -248,27 +190,69 @@ def _paired(p, plan, expected, warmup, repeats, inner):
 
 
 @torch.inference_mode()
-def tune(p: Problem, *, backend="auto", trials=12, warmup=3, repeats=9, inner=3, record=None):
+def tune(
+    p: Problem,
+    *,
+    backend="auto",
+    trials=12,
+    warmup=3,
+    repeats=9,
+    inner=3,
+    record=None,
+    seed=11,
+    population=16,
+    measurement_batch=3,
+    mutation_iterations=300,
+):
     """Return a reusable plan and an audit trail. Search scores are measured medians."""
     if trials < 1 or warmup < 0 or repeats < 1 or inner < 1:
         raise ValueError("positive trials, repeats, inner and nonnegative warmup required")
+    if min(population, measurement_batch, mutation_iterations) < 1 or population < 2:
+        raise ValueError("need a population of two or more and positive batch and mutation counts")
     expected = reference(p, precise=True)
     if not bool(torch.isfinite(expected).all()):
         raise ValueError("non-finite reference output")
-    remaining = candidates(p, backend)
+    evolution = Evolution(p, candidates(p, backend), seed)
+    remaining = set(evolution.plans)
+    limit = min(trials, len(remaining))
     rows = []
-    while remaining and len(rows) < trials:
-        plan, strategy = _next(p, remaining, rows)
-        row = _measure(p, plan, expected, warmup, repeats, inner)
-        row.update(strategy=strategy, trial=len(rows))
-        rows.append(row)
-        if record is not None:
-            record(row)
+    updates = []
+    remaining_edits = mutation_iterations
+    initial = min(limit, max(3, min(8, limit // 3)))
+    while remaining and len(rows) < limit:
+        pending = limit - len(rows)
+        count = initial if not rows else min(measurement_batch, pending)
+        iterations = math.ceil(remaining_edits / math.ceil(pending / measurement_batch))
+        proposals, stats = evolution.propose(rows, remaining, count, iterations, population)
+        if stats is not None:
+            remaining_edits -= iterations
+            updates.append(stats)
+        for plan, strategy, estimate in proposals:
+            remaining.remove(plan)
+            row = _measure(p, plan, expected, warmup, repeats, inner)
+            row.update(strategy=strategy, trial=len(rows), generation=len(updates))
+            if estimate is not None:
+                row["predicted_rows_per_second"] = estimate
+            if row["valid"]:
+                row["rows_per_second"] = len(p.x) * 1e6 / row["median_us"]
+            rows.append(row)
+            if record is not None:
+                record(row)
     choice = select_valid(rows)
     plan = Plan(**choice["plan"])
     comparison = _paired(p, plan, expected, warmup, repeats, inner)
     return {
         "shape_key": p.key,
+        "search": {
+            "seed": seed,
+            "population": population,
+            "measurement_batch": measurement_batch,
+            "mutation_iterations": mutation_iterations,
+            "updates": updates,
+            "candidate_count": len(evolution.plans),
+            "sketches": len(evolution.by_sketch),
+            "cost_model": "throughput_weighted_statement_least_squares",
+        },
         "plan": asdict(plan),
         "trials": rows,
         "comparison": comparison,

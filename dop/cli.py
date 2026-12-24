@@ -4,13 +4,33 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from .operators import Layout, Problem
 from .tuning import audit_tvm, tune
+
+
+def workload_ids(pattern, rows, adapters, seed):
+    """Section 4.1 request distributions, before contiguous run encoding."""
+    if rows < 1 or adapters < 1:
+        raise ValueError("positive rows and adapter count required")
+    rng = np.random.default_rng(seed)
+    if pattern == "distinct":
+        return list(range(rows)), rows
+    if pattern == "identical":
+        return [0] * rows, 1
+    if pattern == "uniform":
+        count = math.ceil(math.sqrt(rows))
+        return rng.integers(count, size=rows).tolist(), count
+    if pattern == "skewed":
+        weights = np.arange(1, adapters + 1, dtype=float) ** -1.5
+        return rng.choice(adapters, size=rows, p=weights / weights.sum()).tolist(), adapters
+    raise ValueError("unknown request pattern")
 
 
 def make_problem(args):
@@ -34,12 +54,17 @@ def make_problem(args):
         return torch.randn(*shape, generator=generator, device=device, dtype=dtype)
 
     n = args.rows
-    offsets = tuple(round(n * (i / args.segments) ** 1.4) for i in range(args.segments + 1))
-    layout = Layout(offsets, tuple(i % args.adapters for i in range(args.segments)))
+    if args.workload == "ragged":
+        count = args.adapters
+        offsets = tuple(round(n * (i / args.segments) ** 1.4) for i in range(args.segments + 1))
+        layout = Layout(offsets, tuple(i % count for i in range(args.segments)))
+    else:
+        ids, count = workload_ids(args.workload, n, args.adapters, args.seed)
+        layout = Layout.from_ids(ids)
     return Problem(
         draw(n, args.in_features),
-        draw(args.adapters, args.in_features, args.rank) / (args.in_features**0.5),
-        draw(args.adapters, args.rank, args.out_features) / (args.rank**0.5),
+        draw(count, args.in_features, args.rank) / (args.in_features**0.5),
+        draw(count, args.rank, args.out_features) / (args.rank**0.5),
         layout,
         draw(n, args.out_features),
         args.scale,
@@ -57,6 +82,14 @@ def main(argv=None):
     parser.add_argument("--out-features", type=int, default=256)
     parser.add_argument("--rank", type=int, default=16)
     parser.add_argument("--adapters", type=int, default=4)
+    parser.add_argument(
+        "--workload",
+        choices=("ragged", "distinct", "uniform", "skewed", "identical"),
+        default="ragged",
+    )
+    parser.add_argument("--population", type=int, default=16)
+    parser.add_argument("--measurement-batch", type=int, default=3)
+    parser.add_argument("--mutation-iterations", type=int, default=300)
     parser.add_argument("--segments", type=int, default=7)
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--scale", type=float, default=1.0)
@@ -97,11 +130,17 @@ def main(argv=None):
             inner=args.inner,
             warmup=args.warmup,
             record=log,
+            seed=args.seed,
+            population=args.population,
+            measurement_batch=args.measurement_batch,
+            mutation_iterations=args.mutation_iterations,
         )
     finally:
         if stream:
             stream.close()
-    result.update(seed=args.seed, scale=args.scale, input_source="generated_tensors")
+    result.update(
+        workload=args.workload, seed=args.seed, scale=args.scale, input_source="generated_tensors"
+    )
     text = json.dumps(result, indent=2, allow_nan=False)
     if args.outdir:
         (args.outdir / "result.json").write_text(text + "\n")

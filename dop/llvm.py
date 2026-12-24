@@ -25,14 +25,25 @@ def _compile(shape, plan):
         (t, o), lambda s, c: te.sum(hidden[s, j] * b[ids[s], j, c], axis=j), name="expand"
     )
     sch = tvm.s_tir.Schedule(te.create_prim_func([x, a, b, ids, out]))
-    for name in ("shrink", "expand"):
-        block = sch.get_sblock(name)
-        rows, cols, reduce = sch.get_loops(block)
-        ro, ri = sch.split(rows, factors=[None, plan.rows])
-        co, ci = sch.split(cols, factors=[None, plan.cols])
+
+    def tile(block, m, n, parallel):
+        rows, cols, reduce = sch.get_loops(block)[-3:]
+        ro, ri = sch.split(rows, factors=[None, m])
+        co, ci = sch.split(cols, factors=[None, n])
         sch.reorder(ro, co, reduce, ri, ci)
+        if parallel:
+            sch.parallel(ro)
         sch.unroll(ri)
         sch.vectorize(ci)
+        return ro
+
+    shrink, expand = sch.get_sblock("shrink"), sch.get_sblock("expand")
+    outer = tile(
+        expand, plan.expand_rows or plan.rows, plan.expand_cols or plan.cols, plan.parallel
+    )
+    if plan.local:
+        sch.compute_at(shrink, outer, preserve_unit_loops=True)
+    tile(shrink, plan.rows, plan.cols, plan.parallel and not plan.local)
 
     return tvm.compile(sch.mod, target="llvm")
 
